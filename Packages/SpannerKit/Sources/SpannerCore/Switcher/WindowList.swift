@@ -63,12 +63,13 @@ public enum WindowPlacement {
             return (false, !coveredDesktops.isDisjoint(with: spaces))
         }
         // Not ordered in, or unknown. A window on no Space was closed; one on
-        // a Space being shown would be on screen unless closed or minimized,
-        // and a minimized one is kept by its minimized flag. One on a Space
-        // not being shown may just be minimized there, so it is kept as
-        // elsewhere rather than dropped.
+        // a Space being shown, or on the desktop a full-screen Space covers,
+        // would be on screen unless closed or minimized, and a minimized one
+        // is kept by its minimized flag. One on another Space may just be
+        // minimized there, so it is kept as elsewhere rather than dropped.
         guard let spaces = spaces() else { return (false, false) }
-        return (spaces.isEmpty || !visibleSpaces.isDisjoint(with: spaces), false)
+        let shown = visibleSpaces.union(coveredDesktops)
+        return (spaces.isEmpty || !shown.isDisjoint(with: spaces), false)
     }
 
     /// True for a window on some Space, none of which a display is showing.

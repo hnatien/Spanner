@@ -160,9 +160,15 @@ struct WindowPlacementTests {
         #expect(!placement.isOrderedOut && placement.isBehindFullScreen)
     }
 
-    @Test func notOrderedInOnACoveredDesktopIsElsewhere() {
+    /// FaceTime keeps closed windows on the desktop they were on; under a
+    /// full-screen Space they must not turn into "Other Space" entries.
+    @Test func notOrderedInOnACoveredDesktopIsOrderedOut() {
         let placement = classify(orderedIn: false, spaces: [2], visible: [200], covered: [2])
-        #expect(!placement.isOrderedOut && !placement.isBehindFullScreen)
+        #expect(placement.isOrderedOut && !placement.isBehindFullScreen)
+    }
+
+    @Test func notOrderedInOnAnUncoveredDesktopWhileFullScreenIsKept() {
+        #expect(!classify(orderedIn: false, spaces: [3], visible: [200], covered: [2]).isOrderedOut)
     }
 
     @Test func spacesAreNotReadForAnOrderedInWindowWithNothingCovered() {
