@@ -10,11 +10,11 @@ struct SystemMenuSummary: View {
         let snapshot = system.snapshot
         HStack(alignment: .top, spacing: Spacing.s) {
             gauge(title: "CPU", fraction: snapshot?.cpu?.total,
-                  tint: SystemStyle.tint(load: snapshot?.cpu?.total ?? 0, base: SystemStyle.cpu),
+                  tint: SystemMetric.processor.tint,
                   detail: coresDetail)
             if system.hardware.gpuName != nil {
                 gauge(title: "GPU", fraction: snapshot?.gpu?.utilization,
-                      tint: SystemStyle.tint(load: snapshot?.gpu?.utilization ?? 0, base: SystemStyle.gpu),
+                      tint: SystemMetric.graphics.tint,
                       detail: snapshot?.gpu?.memoryInUse.map(SpannerFormat.memory) ?? " ")
             }
             gauge(title: "Memory", fraction: snapshot?.memory?.fraction,
@@ -39,7 +39,7 @@ struct SystemMenuSummary: View {
 
     private func memoryDetail(_ memory: MemoryUsage?) -> String {
         guard let memory else { return " " }
-        return "\(SpannerFormat.memory(memory.used)) of \(SpannerFormat.memory(memory.total))"
+        return SpannerFormat.memory(memory.used, of: memory.total)
     }
 
     private func gauge(title: String, fraction: Double?, tint: Color, detail: String) -> some View {

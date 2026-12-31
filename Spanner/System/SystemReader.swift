@@ -19,7 +19,7 @@ nonisolated final class SystemReader: @unchecked Sendable {
         /// identifier ("Mac16,12") when the device tree doesn't name it.
         var modelName: String?
         var physicalMemory: UInt64
-        /// "macOS 26.1 (25B78)".
+        /// "26.1 (25B78)".
         var systemVersion: String
         /// From `kern.boottime`, so uptime includes time asleep (unlike
         /// `ProcessInfo.systemUptime`, which stops while the Mac sleeps).
@@ -133,7 +133,7 @@ nonisolated final class SystemReader: @unchecked Sendable {
 
     private nonisolated static func systemVersion() -> String {
         let version = ProcessInfo.processInfo.operatingSystemVersion
-        var text = "macOS \(version.majorVersion).\(version.minorVersion)"
+        var text = "\(version.majorVersion).\(version.minorVersion)"
         if version.patchVersion > 0 { text += ".\(version.patchVersion)" }
         if let build = sysctlString("kern.osversion") { text += " (\(build))" }
         return text

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import SpannerCore
 
-/// CPU and memory of every readable process, grouped by app the way the
+/// CPU, memory and disk activity of every readable process, grouped by app the way the
 /// energy list groups them (`ProcessIdentifier`).
 ///
 /// One `proc_pid_rusage` call per process, no spawning of `ps` or `top`.
@@ -26,7 +26,7 @@ nonisolated final class ProcessReader: @unchecked Sendable {
         tracker.reset()
     }
 
-    /// The top `limit` apps by CPU and by memory; nil when processes can't
+    /// The top `limit` apps by CPU, memory and disk; nil when processes can't
     /// be listed.
     nonisolated func read(limit: Int) -> ProcessRanking? {
         let needed = Int(proc_listallpids(nil, 0))
@@ -49,6 +49,7 @@ nonisolated final class ProcessReader: @unchecked Sendable {
             samples.append(ProcessSample(pid: pid, startTime: info.ri_proc_start_abstime,
                                          cpuTime: info.ri_user_time &+ info.ri_system_time,
                                          footprint: info.ri_phys_footprint,
+                                         diskBytes: info.ri_diskio_bytesread &+ info.ri_diskio_byteswritten,
                                          groupKey: identity.key, name: identity.name))
         }
         identifier.endPass()

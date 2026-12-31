@@ -23,10 +23,18 @@ final class SystemMonitor: FeatureModule {
     private(set) var gpu: GPUUsage?
     private(set) var memory: MemoryUsage?
     private(set) var cpuHistory = MetricHistory(capacity: SystemMonitor.historyLength)
+    /// The part of `cpuHistory` spent in the kernel.
+    private(set) var kernelHistory = MetricHistory(capacity: SystemMonitor.historyLength)
     private(set) var gpuHistory = MetricHistory(capacity: SystemMonitor.historyLength)
     private(set) var memoryHistory = MetricHistory(capacity: SystemMonitor.historyLength)
+    /// The parts of `memoryHistory` the chart nests inside it: apps and
+    /// wired together, then apps alone.
+    private(set) var appWiredHistory = MetricHistory(capacity: SystemMonitor.historyLength)
+    private(set) var appHistory = MetricHistory(capacity: SystemMonitor.historyLength)
 
     // Page only.
+    /// How the Mac is doing, in words. Nil until the first load reading.
+    private(set) var verdict: SystemVerdict?
     private(set) var loadAverage: LoadAverage?
     /// Time since startup, in whole minutes.
     private(set) var uptime: TimeInterval?
@@ -39,7 +47,16 @@ final class SystemMonitor: FeatureModule {
     private(set) var volumes: [VolumeUsage]?
     private(set) var diskReadHistory = MetricHistory(capacity: SystemMonitor.historyLength)
     private(set) var diskWriteHistory = MetricHistory(capacity: SystemMonitor.historyLength)
+    /// Read and write together, for the tile's trend.
+    private(set) var diskHistory = MetricHistory(capacity: SystemMonitor.historyLength)
     private(set) var processes: ProcessRanking?
+    /// Apps using the GPU. Read only while something shows them.
+    private(set) var graphicsApps: [GraphicsUsage]?
+
+    /// Logical cores, the whole that processor shares are out of.
+    var coreCount: Int {
+        hardware.coreKinds.isEmpty ? ProcessInfo.processInfo.activeProcessorCount : hardware.coreKinds.count
+    }
 
     /// Processor, graphics and memory as one value, for the menu bar tile.
     var snapshot: SystemSnapshot? {
@@ -57,12 +74,24 @@ final class SystemMonitor: FeatureModule {
         didSet { if isPageVisible != oldValue { schedule() } }
     }
 
+    /// Set by the page while it shows the graphics app list, which is the
+    /// only thing that needs per-app GPU time (besides a graphics verdict).
+    @ObservationIgnored var showsGraphicsApps = false {
+        didSet {
+            // Restarted rather than left to its next tick, so the list
+            // fills in a second after graphics is chosen.
+            guard showsGraphicsApps, !oldValue, isPageVisible else { return }
+            processTask = replace(processTask, when: true) { await $0.runProcessLane() }
+        }
+    }
+
     let hardware: SystemReader.Hardware
 
     @ObservationIgnored private let reader = SystemReader()
     @ObservationIgnored private let networkReader = NetworkReader()
     @ObservationIgnored private let diskReader = DiskReader()
     @ObservationIgnored private let processReader = ProcessReader()
+    @ObservationIgnored private let graphicsReader = GraphicsReader()
 
     /// One task per cadence. A replacement waits for the task it replaces
     /// to finish its current read, so a reader is never used by two at once.
@@ -78,6 +107,7 @@ final class SystemMonitor: FeatureModule {
     @ObservationIgnored private var lastTransferSample = Date.distantPast
     @ObservationIgnored private var lastHistorySample = Date.distantPast
     @ObservationIgnored private var lastProcessSample = Date.distantPast
+    @ObservationIgnored private var lastGraphicsSample = Date.distantPast
     /// Counted interfaces at the last read, to notice one coming or going.
     @ObservationIgnored private var lastInterfaces: [String]?
     /// Set when volumes mount or unmount, so the next disk read matches the
@@ -94,8 +124,11 @@ final class SystemMonitor: FeatureModule {
     private static let capacityInterval: Duration = .seconds(30)
     /// Two minutes of history at one sample every two seconds.
     static let historyLength = 60
-    /// Rows in the top processes card.
-    static let processLimit = 6
+    /// Rows in the app list.
+    static let processLimit = 8
+    /// How many samples a verdict averages: ten seconds, so a spike that is
+    /// over before anyone reads the headline doesn't change it.
+    private static let verdictSamples = 5
     /// Load and rates need two readings; the first one shows after this
     /// delay instead of a full interval, so the page fills in almost at once.
     private static let firstFastDelay: Duration = .milliseconds(500)
@@ -166,17 +199,25 @@ final class SystemMonitor: FeatureModule {
         var delay = Self.firstProcessDelay
         while !Task.isCancelled {
             let isAfterGap = Date.now.timeIntervalSince(lastProcessSample) > Self.maxGap
-            let (reader, limit) = (processReader, Self.processLimit)
-            let ranking = await Task.detached(priority: .utility) {
+            let isGraphicsAfterGap = Date.now.timeIntervalSince(lastGraphicsSample) > Self.maxGap
+            let wantsGraphics = showsGraphicsApps || verdict == .graphicsBusy
+            let (reader, graphicsReader, limit) = (processReader, graphicsReader, Self.processLimit)
+            let (ranking, graphics) = await Task.detached(priority: .utility) {
                 if isAfterGap { reader.resetBaseline() }
-                return reader.read(limit: limit)
+                if wantsGraphics && isGraphicsAfterGap { graphicsReader.resetBaseline() }
+                return (reader.read(limit: limit), wantsGraphics ? graphicsReader.read(limit: limit) : nil)
             }.value
             guard !Task.isCancelled else { return }
             lastProcessSample = .now
+            if wantsGraphics {
+                lastGraphicsSample = .now
+                if let graphics, graphics != graphicsApps { graphicsApps = graphics }
+            }
             if let ranking {
                 // Right after a reset CPU has no figures yet; keep the last
                 // ones rather than flashing the placeholder.
-                let shown = ProcessRanking(byCPU: ranking.byCPU ?? processes?.byCPU, byMemory: ranking.byMemory)
+                let shown = ProcessRanking(byCPU: ranking.byCPU ?? processes?.byCPU, byMemory: ranking.byMemory,
+                                           byDisk: ranking.byDisk ?? processes?.byDisk)
                 if shown != processes { processes = shown }
             } else if processes != nil {
                 processes = nil
@@ -296,26 +337,54 @@ final class SystemMonitor: FeatureModule {
         // History is only drawn by the System page; the panel never reads
         // it, so nothing is recorded (or invalidated) for the panel alone.
         guard isPageVisible else { return }
-        // A gap in the sparklines would join two unrelated moments with a
-        // straight line, so history restarts after a pause.
-        if now.timeIntervalSince(lastHistorySample) > Self.maxGap {
-            for history in [\SystemMonitor.cpuHistory, \.gpuHistory, \.memoryHistory, \.downloadHistory,
-                            \.uploadHistory, \.diskReadHistory, \.diskWriteHistory] where self[keyPath: history].count > 0 {
-                self[keyPath: history].removeAll()
-            }
+        // Time nobody measured shows as a break in the charts, so coming
+        // back to the page keeps what was on it.
+        let pause = now.timeIntervalSince(lastHistorySample)
+        if pause > Self.maxGap, cpuHistory.count > 0 {
+            let missed = Int(min(pause / 2, Double(Self.historyLength)))
+            for history in Self.histories { self[keyPath: history].appendGap(missed) }
         }
         lastHistorySample = now
-        if let cpu = reading.system.cpu { cpuHistory.append(cpu.total) }
-        if let gpu = reading.system.gpu { gpuHistory.append(gpu.utilization) }
-        if let memory = reading.system.memory { memoryHistory.append(memory.fraction) }
-        if let rates = reading.network?.rates {
-            downloadHistory.append(rates.inbound)
-            uploadHistory.append(rates.outbound)
+        // Every history gets a value, or a gap, on every sample: they share
+        // one time axis, so position means the same moment in all of them.
+        let load = reading.system.cpu, usage = reading.system.memory
+        let share: (UInt64?) -> Double = { bytes in
+            guard let bytes, let usage, usage.total > 0 else { return .nan }
+            return Double(bytes) / Double(usage.total)
         }
-        if let rates = reading.disk?.rates {
-            diskReadHistory.append(rates.inbound)
-            diskWriteHistory.append(rates.outbound)
+        cpuHistory.append(load?.total ?? .nan)
+        kernelHistory.append(load?.system ?? .nan)
+        gpuHistory.append(reading.system.gpu?.utilization ?? .nan)
+        memoryHistory.append(share(usage?.used))
+        appWiredHistory.append(share(usage.map { $0.app + $0.wired }))
+        appHistory.append(share(usage?.app))
+        downloadHistory.append(reading.network?.rates?.inbound ?? .nan)
+        uploadHistory.append(reading.network?.rates?.outbound ?? .nan)
+        diskReadHistory.append(reading.disk?.rates?.inbound ?? .nan)
+        diskWriteHistory.append(reading.disk?.rates?.outbound ?? .nan)
+        diskHistory.append(reading.disk?.rates.map { $0.inbound + $0.outbound } ?? .nan)
+        updateVerdict()
+    }
+
+    private static let histories: [ReferenceWritableKeyPath<SystemMonitor, MetricHistory>] = [
+        \.cpuHistory, \.kernelHistory, \.gpuHistory, \.memoryHistory, \.appWiredHistory, \.appHistory,
+        \.downloadHistory, \.uploadHistory, \.diskReadHistory, \.diskWriteHistory, \.diskHistory,
+    ]
+
+    private func updateVerdict() {
+        guard let cpu else { return }
+        let heat: SystemVerdict.Conditions.Heat = switch thermalState {
+        case .serious: .serious
+        case .critical: .critical
+        default: .normal
         }
+        let now = SystemVerdict.Conditions(
+            processor: cpuHistory.recentAverage(Self.verdictSamples) ?? cpu.total,
+            graphics: gpuHistory.recentAverage(Self.verdictSamples) ?? 0,
+            memoryPressure: memory?.pressure ?? .normal, heat: heat,
+            startupVolume: volumes?.first(where: \.isStartup))
+        let next = SystemVerdict(now, previous: verdict)
+        if next != verdict { verdict = next }
     }
 }
 

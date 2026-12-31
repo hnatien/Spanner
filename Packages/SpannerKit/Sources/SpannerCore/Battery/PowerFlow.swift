@@ -73,3 +73,51 @@ public struct PowerFlow: Equatable, Sendable {
             : nil
     }
 }
+
+// MARK: - Streams
+
+extension PowerFlow {
+    public enum End: Equatable, Hashable, Sendable { case charger, mac, battery }
+
+    /// Power going from one place to another.
+    public struct Stream: Equatable, Sendable {
+        public let from: End
+        public let to: End
+        public let watts: Double
+
+        public init(from: End, to: End, watts: Double) {
+            self.from = from
+            self.to = to
+            self.watts = watts
+        }
+    }
+
+    /// The flow as the streams that make it up: one charger feeding the Mac
+    /// and the battery, or the charger and the battery both feeding the Mac.
+    /// Streams whose size isn't known, or that carry nothing, are left out.
+    public func streams(isPluggedIn: Bool) -> [Stream] {
+        let battery = batteryWatts ?? 0
+        var streams: [Stream] = []
+        switch (isPluggedIn, batteryDirection) {
+        case (true, .charging):
+            let mac = systemWatts ?? adapterWatts.map { $0 - battery } ?? 0
+            streams = [Stream(from: .charger, to: .mac, watts: mac), Stream(from: .charger, to: .battery, watts: battery)]
+        case (true, .discharging):
+            let charger = systemWatts.map { $0 - battery } ?? adapterWatts ?? 0
+            streams = [Stream(from: .charger, to: .mac, watts: charger), Stream(from: .battery, to: .mac, watts: battery)]
+        case (true, .idle):
+            streams = [Stream(from: .charger, to: .mac, watts: systemWatts ?? adapterWatts ?? 0)]
+        case (false, _):
+            streams = [Stream(from: .battery, to: .mac, watts: systemWatts ?? battery)]
+        }
+        return streams.filter { $0.watts >= Self.smallestStream }
+    }
+
+    /// Under this a stream rounds to "0.0 W".
+    static let smallestStream = 0.05
+
+    /// Plugged in, but the Mac needs more than the charger delivers.
+    public var isBatteryHelpingCharger: Bool {
+        (adapterWatts ?? 0) >= 1 && batteryDirection == .discharging && (batteryWatts ?? 0) >= 1
+    }
+}

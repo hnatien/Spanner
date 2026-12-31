@@ -221,7 +221,7 @@ struct SystemActivityTests {
         let ranking = tracker.update([sample(1, cpu: 0, memory: 3_000_000), sample(2, cpu: 0, memory: 9_000_000)],
                                      at: 0, limit: 8)
         #expect(ranking.byMemory.map(\.name) == ["p2", "p1"])
-        #expect(tracker.update([], at: 1, limit: 8) == ProcessRanking(byCPU: [], byMemory: []))
+        #expect(tracker.update([], at: 1, limit: 8) == ProcessRanking(byCPU: [], byMemory: [], byDisk: []))
     }
 
     @Test func noCPUWithoutElapsedTime() {

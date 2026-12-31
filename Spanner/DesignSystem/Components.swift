@@ -59,6 +59,9 @@ extension PageHeader where Accessory == EmptyView {
 
 /// Scrollable page container used by every main-window section.
 struct Page<Content: View>: View {
+    /// Settings read best in a narrow column; pages that use a second
+    /// column in wide windows raise this.
+    var maxWidth: CGFloat = 820
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -68,7 +71,7 @@ struct Page<Content: View>: View {
             }
             .padding(.horizontal, Spacing.xxl)
             .padding(.vertical, Spacing.xl)
-            .frame(maxWidth: 820, alignment: .topLeading)
+            .frame(maxWidth: maxWidth, alignment: .topLeading)
             .frame(maxWidth: .infinity, alignment: .top)
         }
         .scrollContentBackground(.hidden)
@@ -121,12 +124,20 @@ struct FactStyle: LabeledContentStyle {
 /// Mac doesn't report are simply left out by the caller.
 struct FactCard<Rows: View>: View {
     let title: String
+    var subtitle: String?
     @ViewBuilder var rows: Rows
 
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: Spacing.xs) {
-                CardTitle(title: title)
+                VStack(alignment: .leading, spacing: Spacing.xxs) {
+                    CardTitle(title: title)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 VStack(spacing: 0) {
                     Group(subviews: rows) { subviews in
                         ForEach(Array(subviews.enumerated()), id: \.element.id) { index, row in
@@ -212,46 +223,6 @@ struct SettingsRow<Control: View>: View {
             control
         }
         .frame(minHeight: 24)
-    }
-}
-
-/// A labelled metric: small caption, large monospaced value, optional detail.
-struct StatTile: View {
-    let title: String
-    let value: String
-    var detail: String? = nil
-    var symbol: String? = nil
-    var tint: Color = .secondary
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.xs) {
-            Label {
-                Text(title)
-            } icon: {
-                if let symbol {
-                    Image(systemName: symbol).foregroundStyle(tint)
-                }
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .labelStyle(.titleAndIcon)
-
-            Text(value)
-                .font(.title3.weight(.semibold))
-                .monospacedDigit()
-                .contentTransition(.numericText())
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-
-            if let detail {
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(2)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
     }
 }
 

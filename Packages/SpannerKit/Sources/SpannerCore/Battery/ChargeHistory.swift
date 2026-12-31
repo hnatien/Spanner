@@ -176,6 +176,41 @@ public struct ChargeHistory: Codable, Equatable, Sendable {
         return segments
     }
 
+    /// What the Mac drew over the last `window` seconds, averaged over
+    /// stretches of `bucket` seconds that start on round clock times, oldest
+    /// first. Stretches nobody measured are left out.
+    public func powerUse(within window: TimeInterval, now: Date, bucket: TimeInterval) -> [PowerUse] {
+        var buckets: [(start: Double, sum: Double, count: Int)] = []
+        for sample in samples(within: window, now: now) {
+            // Right after waking the counter reads zero; no Mac runs on none.
+            guard let watts = sample.systemWatts, watts > 0 else { continue }
+            let start = (sample.date.timeIntervalSinceReferenceDate / bucket).rounded(.down) * bucket
+            if buckets.last?.start == start {
+                buckets[buckets.count - 1].sum += watts
+                buckets[buckets.count - 1].count += 1
+            } else {
+                buckets.append((start, watts, 1))
+            }
+        }
+        return buckets.map {
+            PowerUse(start: Date(timeIntervalSinceReferenceDate: $0.start), watts: $0.sum / Double($0.count))
+        }
+    }
+
+    /// Mean draw over the last `window` seconds; nil when none was measured.
+    public func averagePower(within window: TimeInterval, now: Date) -> Double? {
+        let watts = samples(within: window, now: now).compactMap(\.systemWatts).filter { $0 > 0 }
+        return watts.isEmpty ? nil : watts.reduce(0, +) / Double(watts.count)
+    }
+
+    /// The sample nearest to `date`, or nil when none was recorded close by.
+    public func sample(near date: Date, tolerance: TimeInterval = missingDataThreshold) -> ChargeSample? {
+        let next = samples.firstIndex { $0.date >= date } ?? samples.count
+        return [next - 1, next].filter(samples.indices.contains).map { samples[$0] }
+            .min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
+            .flatMap { abs($0.date.timeIntervalSince(date)) <= tolerance ? $0 : nil }
+    }
+
     /// How fast the charge is moving in the current charging or
     /// non-charging stretch, measured over at most its last `window`
     /// seconds. Nil until the stretch spans `minimumSpan`, because whole
@@ -210,6 +245,23 @@ public struct ChargeHistory: Codable, Equatable, Sendable {
         return ChargeSession(start: bridged[startIndex].date, end: end.date,
                              fromPercent: bridged[startIndex].percent, toPercent: end.percent,
                              isOngoing: isOngoing)
+    }
+}
+
+/// Average draw over one stretch of time.
+public struct PowerUse: Equatable, Sendable {
+    public let start: Date
+    public let watts: Double
+
+    public init(start: Date, watts: Double) {
+        self.start = start
+        self.watts = watts
+    }
+
+    /// A round top for a power axis: the first of 5, 10, 20, 50… at or above
+    /// `peak`. Never below 5 W, so a resting Mac doesn't look busy.
+    public static func scale(peak: Double) -> Double {
+        [5, 10, 20, 50, 100, 200].first { $0 >= peak } ?? (peak / 100).rounded(.up) * 100
     }
 }
 

@@ -8,6 +8,19 @@ public enum BatteryFormat {
         watts >= 100 ? String(format: "%.0f W", watts) : String(format: "%.1f W", watts)
     }
 
+    /// Power for one app: "1.2 W", or "85 mW" below a watt, where most sit.
+    public static func appPower(_ watts: Double) -> String {
+        if watts > 0, watts < 0.0005 { return "<1 mW" }
+        return watts >= 0.9995 ? Self.watts(watts) : String(format: "%.0f mW", watts * 1000)
+    }
+
+    /// Energy for one app, from joules: "1.4 Wh" or "320 mWh".
+    public static func energy(joules: Double) -> String {
+        let wattHours = joules / 3600
+        if wattHours > 0, wattHours < 0.0005 { return "<1 mWh" }
+        return wattHours >= 0.9995 ? String(format: "%.1f Wh", wattHours) : String(format: "%.0f mWh", wattHours * 1000)
+    }
+
     /// Millivolts as volts: "12.88 V" (or "20 V" with digits: 0).
     public static func volts(_ millivolts: Int, digits: Int = 2) -> String {
         String(format: "%.\(digits)f V", Double(millivolts) / 1000)

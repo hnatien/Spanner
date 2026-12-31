@@ -1,28 +1,54 @@
-import Charts
 import SpannerCore
 import SwiftUI
 
-/// Colours for load gauges: each metric keeps its own hue until it runs
-/// hot, then turns orange and red so trouble stands out at a glance.
-enum SystemStyle {
-    static let cpu = Color.blue
-    static let gpu = Color.purple
-    static let memory = Color.teal
-    /// Download and read, upload and write: the Network and Disk cards
-    /// share one pair so "in" and "out" look the same on both.
-    static let inbound = Color.cyan
-    static let outbound = Color.indigo
-    static let disk = Color.gray
+/// The five things the System page follows, in the order it shows them.
+enum SystemMetric: String, CaseIterable, Identifiable {
+    case processor, memory, graphics, network, disk
 
-    static func tint(load: Double, base: Color) -> Color {
-        load >= 0.95 ? .red : load >= 0.8 ? .orange : base
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .processor: "Processor"
+        case .memory: "Memory"
+        case .graphics: "Graphics"
+        case .network: "Network"
+        case .disk: "Disk"
+        }
     }
 
-    /// Memory is coloured by pressure, not fill: a full but healthy cache is
-    /// normal on macOS, while pressure means apps are being slowed down.
+    var symbol: String {
+        switch self {
+        case .processor: "cpu"
+        case .memory: "memorychip"
+        case .graphics: "display"
+        case .network: "network"
+        case .disk: "internaldrive"
+        }
+    }
+
+    /// One hue per metric, used for everything about it. The order keeps
+    /// neighbours apart for colour-blind readers (blue next to purple isn't),
+    /// and every tile also has a name and a symbol.
+    /// Teal and green lean towards the text colour, because the system's own
+    /// are too pale for a thin line on white.
+    var tint: Color {
+        switch self {
+        case .processor: .blue
+        case .memory: .teal.mix(with: .primary, by: 0.15)
+        case .graphics: .purple
+        case .network: .green.mix(with: .primary, by: 0.15)
+        case .disk: .indigo
+        }
+    }
+}
+
+/// Colours and words for system states. Orange and red mean trouble only:
+/// a busy processor is doing its job, so load never changes colour.
+enum SystemStyle {
     static func tint(for pressure: MemoryPressure) -> Color {
         switch pressure {
-        case .normal: memory
+        case .normal: SystemMetric.memory.tint
         case .warning: .orange
         case .critical: .red
         }
@@ -31,54 +57,49 @@ enum SystemStyle {
     static func label(for pressure: MemoryPressure) -> String {
         switch pressure {
         case .normal: "Normal"
-        case .warning: "Elevated"
+        case .warning: "High"
         case .critical: "Critical"
         }
     }
 
-    /// Serious and Critical mean macOS is slowing the chip down to cool it,
-    /// so they say so instead of only naming the level.
     static func label(for state: ProcessInfo.ThermalState) -> String {
         switch state {
-        case .nominal: "Thermal: Nominal"
-        case .fair: "Thermal: Fair"
-        case .serious: "Throttling: Serious"
-        case .critical: "Throttling: Critical"
-        @unknown default: "Thermal: Unknown"
+        case .nominal: "Normal"
+        case .fair: "Slightly warm"
+        case .serious: "Hot, slowed to cool down"
+        case .critical: "Very hot, slowed to cool down"
+        @unknown default: "Unknown"
         }
     }
 
-    static func tint(for state: ProcessInfo.ThermalState) -> Color {
-        switch state {
-        case .nominal: .secondary
-        case .fair: .yellow
-        case .serious: .orange
+    static func tint(for severity: SystemVerdict.Severity) -> Color {
+        switch severity {
+        case .good: .green
+        case .working: .blue
+        case .warning: .orange
         case .critical: .red
-        @unknown default: .secondary
         }
     }
 
-    static func symbol(for state: ProcessInfo.ThermalState) -> String {
-        switch state {
-        case .nominal: "thermometer.low"
-        case .fair: "thermometer.medium"
-        case .serious, .critical: "thermometer.high"
-        @unknown default: "thermometer.medium"
+    static func symbol(for verdict: SystemVerdict) -> String {
+        switch verdict {
+        case .idle, .smooth: "checkmark.circle.fill"
+        case .busy, .graphicsBusy: "bolt.circle.fill"
+        case .hot, .veryHot: "thermometer.high"
+        case .storageLow, .memoryTight: "exclamationmark.triangle.fill"
+        case .memoryCritical: "exclamationmark.octagon.fill"
         }
     }
 }
 
-/// Circular load gauge with the percentage in the middle. Plain shapes, no
-/// Canvas or timeline: it redraws only when its value changes.
+/// Circular load gauge with the percentage in the middle, for the menu bar
+/// panel. Plain shapes, no Canvas or timeline: it redraws only when its
+/// value changes.
 struct LoadRing: View {
     /// 0...1, or nil while the first reading is pending.
     let fraction: Double?
     let tint: Color
     var size: CGFloat = 46
-    /// Springs to each new value. The System page turns this off: there,
-    /// every animation frame re-lays out the whole page, and a spring every
-    /// two seconds kept the window rendering most of the time.
-    var animated = true
 
     var body: some View {
         let lineWidth = size * 0.11
@@ -97,159 +118,6 @@ struct LoadRing: View {
                 .padding(.horizontal, lineWidth)
         }
         .frame(width: size, height: size)
-        .animation(animated ? .spanner : nil, value: fraction)
-    }
-}
-
-/// Horizontal bar split into proportional coloured segments, with the
-/// remainder of `total` left empty. Laid out by `ProportionalStack`, so it
-/// needs no GeometryReader. It doesn't animate: it's redrawn with live
-/// values every few seconds, and each animation frame costs a page layout.
-struct StackedBar: View {
-    struct Segment: Identifiable, Equatable {
-        let id: String
-        let value: Double
-        let color: Color
-    }
-
-    let segments: [Segment]
-    let total: Double
-    var height: CGFloat = 10
-
-    var body: some View {
-        ProportionalStack(spacing: 1.5) {
-            ForEach(segments) { segment in
-                Rectangle()
-                    .fill(segment.color.gradient)
-                    .layoutValue(key: ProportionalStack.Fraction.self,
-                                 value: total > 0 ? min(1, max(0, segment.value / total)) : 0)
-            }
-        }
-        .frame(height: height)
-        .background(.quaternary)
-        .clipShape(.capsule)
-        .accessibilityHidden(true)
-    }
-}
-
-/// Places children left to right, each as wide as its `Fraction` of the
-/// container minus the spacing that follows it.
-struct ProportionalStack: Layout {
-    struct Fraction: LayoutValueKey {
-        static let defaultValue: Double = 0
-    }
-
-    var spacing: CGFloat = 0
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 0, height: 0))
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
-        for subview in subviews {
-            let fraction = subview[Fraction.self]
-            let width = max(0, bounds.width * fraction - spacing)
-            subview.place(at: CGPoint(x: x, y: bounds.minY), anchor: .topLeading,
-                          proposal: ProposedViewSize(width: width, height: bounds.height))
-            if fraction > 0 { x += width + spacing }
-        }
-    }
-}
-
-/// Stat tiles in one row when they fit at their natural width, otherwise
-/// two per row, so a narrow window reflows them instead of shrinking or
-/// truncating the numbers.
-struct TileRow<Content: View>: View {
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: Spacing.l) { content }
-            Group(subviews: content) { subviews in
-                Grid(alignment: .topLeading, horizontalSpacing: Spacing.l, verticalSpacing: Spacing.m) {
-                    ForEach(Array(stride(from: 0, to: subviews.count, by: 2)), id: \.self) { start in
-                        GridRow {
-                            subviews[start]
-                            if start + 1 < subviews.count { subviews[start + 1] }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The last two minutes of a two-way rate (download and upload, read and
-/// write) as two lines. The scale follows the busier direction, with a
-/// 1 KB/s floor so an idle link doesn't magnify background chatter into
-/// mountains. Animations are off, as in `LoadChart`.
-struct RateChart: View {
-    struct Series {
-        let title: String
-        let history: MetricHistory
-        let tint: Color
-    }
-
-    let inbound: Series
-    let outbound: Series
-
-    private static let minimumScale = 1_000.0
-
-    var body: some View {
-        let peak = max(inbound.history.values.max() ?? 0, outbound.history.values.max() ?? 0, Self.minimumScale)
-        Group {
-            if inbound.history.count < 2 {
-                Text("Collecting data…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Chart {
-                    ForEach(inbound.history.samples) { sample in
-                        AreaMark(x: .value("Time", sample.id), y: .value("Rate", sample.value),
-                                 series: .value("Direction", inbound.title))
-                            .foregroundStyle(inbound.tint.opacity(0.18).gradient)
-                            .interpolationMethod(.monotone)
-                        LineMark(x: .value("Time", sample.id), y: .value("Rate", sample.value),
-                                 series: .value("Direction", inbound.title))
-                            .foregroundStyle(inbound.tint)
-                            .lineStyle(StrokeStyle(lineWidth: 1.5))
-                            .interpolationMethod(.monotone)
-                    }
-                    ForEach(outbound.history.samples) { sample in
-                        LineMark(x: .value("Time", sample.id), y: .value("Rate", sample.value),
-                                 series: .value("Direction", outbound.title))
-                            .foregroundStyle(outbound.tint)
-                            .lineStyle(StrokeStyle(lineWidth: 1.5))
-                            .interpolationMethod(.monotone)
-                    }
-                }
-                .chartXScale(domain: inbound.history.idDomain)
-                .chartYScale(domain: 0...(peak * 1.1))
-                .chartXAxis(.hidden)
-                .chartYAxis {
-                    AxisMarks(position: .trailing, values: [0, peak / 2, peak]) { value in
-                        AxisGridLine()
-                        AxisValueLabel {
-                            if let rate = value.as(Double.self) { Text(SpannerFormat.rate(rate)) }
-                        }
-                    }
-                }
-                .chartLegend(.hidden)
-                .transaction { $0.animation = nil }
-            }
-        }
-        .frame(height: 110)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Last two minutes")
-        .accessibilityValue(accessibilityValue)
-    }
-
-    private var accessibilityValue: String {
-        guard let inboundNow = inbound.history.last, let outboundNow = outbound.history.last else {
-            return "Collecting data"
-        }
-        return "\(inbound.title) \(SpannerFormat.rate(inboundNow)), \(outbound.title) \(SpannerFormat.rate(outboundNow))"
+        .animation(.spanner, value: fraction)
     }
 }

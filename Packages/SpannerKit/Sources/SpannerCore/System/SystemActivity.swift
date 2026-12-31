@@ -213,15 +213,19 @@ public struct ProcessSample: Equatable, Sendable {
     public let cpuTime: UInt64
     /// `ri_phys_footprint`: Activity Monitor's "Memory" column.
     public let footprint: UInt64
+    /// `ri_diskio_bytesread + ri_diskio_byteswritten`, since the process started.
+    public let diskBytes: UInt64
     /// What to group by: the owning app bundle path, or the executable path.
     public let groupKey: String
     public let name: String
 
-    public init(pid: Int32, startTime: UInt64, cpuTime: UInt64, footprint: UInt64, groupKey: String, name: String) {
+    public init(pid: Int32, startTime: UInt64, cpuTime: UInt64, footprint: UInt64, diskBytes: UInt64 = 0,
+                groupKey: String, name: String) {
         self.pid = pid
         self.startTime = startTime
         self.cpuTime = cpuTime
         self.footprint = footprint
+        self.diskBytes = diskBytes
         self.groupKey = groupKey
         self.name = name
     }
@@ -238,34 +242,41 @@ public struct ProcessUsage: Identifiable, Equatable, Sendable {
     public let cpu: Double
     /// Footprint, rounded to what `SpannerFormat.memory` shows.
     public let memory: UInt64
+    /// Bytes read and written per second over the last interval, rounded to
+    /// what `SpannerFormat.rate` shows.
+    public let disk: Double
 
-    public init(groupKey: String, name: String, cpu: Double, memory: UInt64) {
+    public init(groupKey: String, name: String, cpu: Double, memory: UInt64, disk: Double = 0) {
         self.groupKey = groupKey
         self.name = name
         self.cpu = cpu
         self.memory = memory
+        self.disk = disk
     }
 
     /// False for processes outside any app bundle, grouped by their own path.
     public var isApp: Bool { groupKey.hasSuffix(".app") }
 }
 
-/// The busiest apps by CPU and by memory.
+/// The busiest apps by CPU, memory and disk activity.
 public struct ProcessRanking: Equatable, Sendable {
     /// Nil until two samples exist, since CPU is a difference.
     public let byCPU: [ProcessUsage]?
     public let byMemory: [ProcessUsage]
+    /// Only apps that touched the disk; nil until two samples exist.
+    public let byDisk: [ProcessUsage]?
 
-    public init(byCPU: [ProcessUsage]?, byMemory: [ProcessUsage]) {
+    public init(byCPU: [ProcessUsage]?, byMemory: [ProcessUsage], byDisk: [ProcessUsage]? = nil) {
         self.byCPU = byCPU
         self.byMemory = byMemory
+        self.byDisk = byDisk
     }
 }
 
-/// Turns successive process samples into per-app CPU and memory rankings.
+/// Turns successive process samples into per-app CPU, memory and disk rankings.
 ///
-/// CPU time is cumulative per process, so load is the difference between
-/// two samples over the time between them. Processes are matched on pid
+/// CPU time and disk bytes are cumulative per process, so load is the
+/// difference between two samples over the time between them. Processes are matched on pid
 /// plus start time, so a reused pid starts fresh instead of inheriting (or
 /// subtracting) another process's time.
 public struct ProcessTracker: Sendable {
@@ -277,7 +288,7 @@ public struct ProcessTracker: Sendable {
     /// Nanoseconds per mach time unit. 1 on Intel, 125/3 on Apple silicon:
     /// treating mach units as nanoseconds there undercounts CPU 40-fold.
     private let nanosecondsPerTick: Double
-    private var previous: [Key: UInt64] = [:]
+    private var previous: [Key: (cpuTime: UInt64, diskBytes: UInt64)] = [:]
     private var lastTime: TimeInterval?
 
     /// `numer` and `denom` from `mach_timebase_info`.
@@ -291,20 +302,25 @@ public struct ProcessTracker: Sendable {
         lastTime = nil
     }
 
-    /// The top `limit` groups by CPU and by memory. `time` is monotonic seconds.
+    /// The top `limit` groups by CPU, by memory and by disk activity. `time` is monotonic seconds.
     public mutating func update(_ samples: [ProcessSample], at time: TimeInterval, limit: Int) -> ProcessRanking {
         var cpuTicks: [String: UInt64] = [:]
+        var diskBytes: [String: UInt64] = [:]
         var memory: [String: UInt64] = [:]
         var names: [String: String] = [:]
-        var current: [Key: UInt64] = [:]
+        var current: [Key: (cpuTime: UInt64, diskBytes: UInt64)] = [:]
         current.reserveCapacity(samples.count)
         for sample in samples {
             let key = Key(pid: sample.pid, startTime: sample.startTime)
-            current[key] = sample.cpuTime
+            current[key] = (sample.cpuTime, sample.diskBytes)
             names[sample.groupKey] = names[sample.groupKey] ?? sample.name
             memory[sample.groupKey, default: 0] += sample.footprint
-            if let before = previous[key], sample.cpuTime >= before {
-                cpuTicks[sample.groupKey, default: 0] += sample.cpuTime - before
+            guard let before = previous[key] else { continue }
+            if sample.cpuTime >= before.cpuTime {
+                cpuTicks[sample.groupKey, default: 0] += sample.cpuTime - before.cpuTime
+            }
+            if sample.diskBytes >= before.diskBytes {
+                diskBytes[sample.groupKey, default: 0] += sample.diskBytes - before.diskBytes
             }
         }
         let elapsed = lastTime.map { time - $0 } ?? 0
@@ -316,10 +332,12 @@ public struct ProcessTracker: Sendable {
             let seconds = Double(cpuTicks[key] ?? 0) * nanosecondsPerTick / 1e9
             return ProcessUsage(groupKey: key, name: names[key] ?? key,
                                 cpu: hasCPU ? (seconds / elapsed * 1000).rounded() / 1000 : 0,
-                                memory: SpannerFormat.displayedMemory(bytes))
+                                memory: SpannerFormat.displayedMemory(bytes),
+                                disk: hasCPU ? SpannerFormat.displayedBytes(Double(diskBytes[key] ?? 0) / elapsed) : 0)
         }
         let byCPU = hasCPU ? Self.top(groups, limit: limit, by: \.cpu) : nil
-        return ProcessRanking(byCPU: byCPU, byMemory: Self.top(groups, limit: limit, by: \.memory))
+        let byDisk = hasCPU ? Self.top(groups.filter { $0.disk > 0 }, limit: limit, by: \.disk) : nil
+        return ProcessRanking(byCPU: byCPU, byMemory: Self.top(groups, limit: limit, by: \.memory), byDisk: byDisk)
     }
 
     /// Highest first; ties by name, then key, so equal values keep a
@@ -333,5 +351,75 @@ public struct ProcessTracker: Sendable {
             return $0.groupKey < $1.groupKey
         }
         return Array(ranked.prefix(max(0, limit)))
+    }
+}
+
+// MARK: - Graphics by app
+
+/// One graphics connection's counter at a moment. An app can hold several.
+public struct GraphicsSample: Equatable, Sendable {
+    /// Registry id of the connection; never reused while the Mac is up.
+    public let id: UInt64
+    /// GPU time used through this connection, in nanoseconds.
+    public let gpuTime: UInt64
+    public let groupKey: String
+    public let name: String
+
+    public init(id: UInt64, gpuTime: UInt64, groupKey: String, name: String) {
+        self.id = id
+        self.gpuTime = gpuTime
+        self.groupKey = groupKey
+        self.name = name
+    }
+}
+
+/// Share of the GPU's time one app used over the last interval.
+public struct GraphicsUsage: Identifiable, Equatable, Sendable {
+    public var id: String { groupKey }
+    public let groupKey: String
+    public let name: String
+    /// 0...1, rounded to the 0.1% shown.
+    public let share: Double
+
+    public init(groupKey: String, name: String, share: Double) {
+        self.groupKey = groupKey
+        self.name = name
+        self.share = share
+    }
+}
+
+/// Turns successive graphics samples into a per-app ranking, the way
+/// `ProcessTracker` does for CPU.
+public struct GraphicsTracker: Sendable {
+    private var previous: [UInt64: UInt64] = [:]
+    private var lastTime: TimeInterval?
+
+    public init() {}
+
+    public mutating func reset() {
+        previous = [:]
+        lastTime = nil
+    }
+
+    /// The top `limit` apps that used the GPU since the last update, or nil
+    /// on the first. A connection counts from its second reading.
+    public mutating func update(_ samples: [GraphicsSample], at time: TimeInterval, limit: Int) -> [GraphicsUsage]? {
+        defer {
+            previous = Dictionary(samples.map { ($0.id, $0.gpuTime) }, uniquingKeysWith: { max($0, $1) })
+            lastTime = time
+        }
+        guard let lastTime, time > lastTime else { return nil }
+        var used: [String: (name: String, time: UInt64)] = [:]
+        for sample in samples {
+            guard let before = previous[sample.id], sample.gpuTime > before else { continue }
+            used[sample.groupKey, default: (sample.name, 0)].time += sample.gpuTime - before
+        }
+        return used.map { key, value in
+            let share = Double(value.time) / 1e9 / (time - lastTime)
+            return GraphicsUsage(groupKey: key, name: value.name, share: (min(1, share) * 1000).rounded() / 1000)
+        }
+        .filter { $0.share > 0 }
+        .sorted { $0.share != $1.share ? $0.share > $1.share : $0.groupKey < $1.groupKey }
+        .prefix(max(0, limit)).map { $0 }
     }
 }

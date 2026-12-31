@@ -133,6 +133,12 @@ public struct CoreCluster: Identifiable, Equatable, Sendable {
     public let range: Range<Int>
     public var id: Int { range.lowerBound }
 
+    /// Mean load of this cluster's cores; nil when `cores` doesn't cover it.
+    public func load(in cores: [Double]) -> Double? {
+        guard !range.isEmpty, range.upperBound <= cores.count else { return nil }
+        return cores[range].reduce(0, +) / Double(range.count)
+    }
+
     public init(kind: CoreKind, range: Range<Int>) {
         self.kind = kind
         self.range = range
@@ -263,7 +269,9 @@ public struct MetricHistory: Equatable, Sendable {
     public struct Sample: Identifiable, Equatable, Sendable {
         /// Position in everything ever appended; never reused.
         public let id: Int
+        /// Not a number where nothing was measured (see `appendGap`).
         public let value: Double
+        public var isGap: Bool { value.isNaN }
     }
 
     public let capacity: Int
@@ -316,6 +324,19 @@ public struct MetricHistory: Equatable, Sendable {
         appendedCount += 1
     }
 
+    /// Records `count` moments nobody measured, so a chart shows a pause as
+    /// a break in the line instead of joining two unrelated moments.
+    public mutating func appendGap(_ count: Int) {
+        for _ in 0..<min(max(0, count), capacity) { append(.nan) }
+    }
+
+    /// Mean of the newest `count` values, or nil when any is missing.
+    public func recentAverage(_ count: Int) -> Double? {
+        let recent = values.suffix(count)
+        guard count > 0, recent.count == count, !recent.contains(where: \.isNaN) else { return nil }
+        return recent.reduce(0, +) / Double(count)
+    }
+
     /// Empties the history; ids keep counting up so a chart never mistakes
     /// a new sample for an old one.
     public mutating func removeAll() {
@@ -324,7 +345,9 @@ public struct MetricHistory: Equatable, Sendable {
     }
 
     public static func == (lhs: MetricHistory, rhs: MetricHistory) -> Bool {
-        lhs.capacity == rhs.capacity && lhs.appendedCount == rhs.appendedCount && lhs.values == rhs.values
+        // Bit patterns, because a gap is NaN and NaN never equals itself.
+        lhs.capacity == rhs.capacity && lhs.appendedCount == rhs.appendedCount
+            && lhs.values.map(\.bitPattern) == rhs.values.map(\.bitPattern)
     }
 }
 
@@ -355,6 +378,25 @@ extension SpannerFormat {
         String(format: "%.1f%%", (fraction.isFinite ? max(0, fraction) : 0) * 100)
     }
 
+    /// A small share with one decimal below 10%, where whole numbers would
+    /// make most apps read as 0% or 1%: "0.4%", "9.6%", "42%".
+    public static func share(_ fraction: Double) -> String {
+        let percent = (fraction.isFinite ? min(1, max(0, fraction)) : 0) * 100
+        return percent < 9.95 ? String(format: "%.1f%%", percent) : "\(Int(percent.rounded()))%"
+    }
+
+    /// Installed memory, always a whole number of gigabytes: "16 GB".
+    public static func wholeMemory(_ bytes: UInt64) -> String {
+        "\(Int((Double(bytes) / 1_073_741_824).rounded())) GB"
+    }
+
+    /// Memory in use against what is installed, with the unit said once when
+    /// both share it: "11.7 of 16 GB", "900 MB of 16 GB".
+    public static func memory(_ used: UInt64, of total: UInt64) -> String {
+        let used = memory(used), total = wholeMemory(total)
+        return used.hasSuffix(" GB") ? "\(used.dropLast(3)) of \(total)" : "\(used) of \(total)"
+    }
+
     /// Decimal size, the way Finder shows file and disk sizes: "512 KB",
     /// "1.2 GB", "245 GB".
     public static func bytes(_ count: UInt64) -> String {
@@ -381,6 +423,15 @@ extension SpannerFormat {
         return hours % 24 == 0 ? "\(days) d" : "\(days) d \(hours % 24) h"
     }
 
+    /// A round top for a rate axis, just above `peak`: 1, 2 or 5 times a
+    /// power of ten, and never below `floor`, so background chatter on an
+    /// idle link isn't magnified into mountains.
+    public static func rateScale(peak: Double, floor: Double = 100_000) -> Double {
+        let peak = max(peak.isFinite ? peak : 0, floor)
+        let magnitude = pow(10, (log10(peak)).rounded(.down))
+        return [1, 2, 5, 10].map { $0 * magnitude }.first { $0 >= peak * 0.999 } ?? 10 * magnitude
+    }
+
     private static let byteUnits = ["B", "KB", "MB", "GB", "TB", "PB"]
 
     private static func byteString(_ bytes: Double) -> String {
@@ -404,6 +455,28 @@ extension SpannerFormat {
                 continue
             }
             return (rounded, unit, decimals)
+        }
+    }
+}
+
+/// A Mac's marketing name split the way About This Mac shows it:
+/// "MacBook Air (13-inch, M4, 2025)" → "MacBook Air", "13-inch, M4, 2025".
+public struct MacModelName: Equatable, Sendable {
+    public let name: String
+    public let details: String?
+
+    public init(_ full: String?) {
+        guard let full, !full.isEmpty else {
+            name = "This Mac"
+            details = nil
+            return
+        }
+        if let open = full.range(of: " ("), full.hasSuffix(")"), open.upperBound < full.index(before: full.endIndex) {
+            name = String(full[..<open.lowerBound])
+            details = String(full[open.upperBound...].dropLast())
+        } else {
+            name = full
+            details = nil
         }
     }
 }

@@ -103,13 +103,15 @@ nonisolated final class DiskReader: @unchecked Sendable {
 
     private nonisolated static let volumeKeys: [URLResourceKey] = [
         .volumeLocalizedNameKey, .volumeUUIDStringKey, .volumeIsLocalKey, .volumeIsBrowsableKey,
-        .volumeIsRootFileSystemKey, .volumeIsInternalKey, .volumeTotalCapacityKey,
+        .volumeIsRootFileSystemKey, .volumeIsInternalKey, .volumeIsReadOnlyKey, .volumeTotalCapacityKey,
         .volumeAvailableCapacityForImportantUsageKey,
     ]
 
     /// Mounted volumes as Finder's sidebar lists them, startup volume first.
     /// "Available" counts purgeable space, as Finder does. A volume ejected
-    /// while it's read is skipped. Nil when the mount table can't be read.
+    /// while it's read is skipped, and so are read-only ones: an opened
+    /// installer image is always full, which would look like a problem. The
+    /// startup volume counts as read-only too, but isn't one. Nil when the mount table can't be read.
     nonisolated static func volumes() -> [VolumeUsage]? {
         guard let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: volumeKeys,
                                                                options: [.skipHiddenVolumes]) else { return nil }
@@ -118,6 +120,7 @@ nonisolated final class DiskReader: @unchecked Sendable {
             guard let values = try? url.resourceValues(forKeys: keys),
                   VolumeUsage.isShown(path: url.path, isLocal: values.volumeIsLocal ?? false,
                                       isBrowsable: values.volumeIsBrowsable ?? false),
+                  values.volumeIsRootFileSystem == true || values.volumeIsReadOnly != true,
                   let total = values.volumeTotalCapacity, total > 0,
                   let available = values.volumeAvailableCapacityForImportantUsage, available >= 0 else { return nil }
             return VolumeUsage(id: values.volumeUUIDString ?? url.path,

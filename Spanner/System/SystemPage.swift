@@ -1,353 +1,310 @@
-import Charts
 import SpannerCore
 import SwiftUI
 
-/// Main-window page with live processor, graphics, memory, network and
-/// disk activity, the busiest apps, and facts about this Mac.
+/// How the Mac is doing and what is using it.
 ///
-/// Each card reads only the monitor properties it shows, so a new network
-/// rate redraws the Network card and nothing else. This body reads nothing
-/// that changes.
+/// The page answers in three steps, each a closer look than the last: a
+/// sentence, five live tiles, and the chosen tile's chart with the apps
+/// behind it. A wide window puts the apps beside the chart, so the whole
+/// answer fits on one screen.
+///
+/// This body reads nothing that changes with a sample. Each part reads only
+/// the monitor properties it shows, so a new network rate redraws the
+/// Network tile and nothing else.
 struct SystemPage: View {
     @Environment(SystemMonitor.self) private var system
     @Environment(\.appearsActive) private var appearsActive
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var tiles
+    @AppStorage("system.metric") private var storedMetric = SystemMetric.processor
+    @State private var layout = PageLayout.regular
+
+    private static let sideColumn: CGFloat = 300
+
+    private nonisolated enum PageLayout {
+        /// Too narrow for a symbol beside each tile's name.
+        case compact
+        case regular
+        /// Room for the apps beside the chart.
+        case wide
+
+        init(width: CGFloat) {
+            self = width < 560 ? .compact : width < 860 ? .regular : .wide
+        }
+    }
+
+    private var metrics: [SystemMetric] {
+        SystemMetric.allCases.filter { $0 != .graphics || system.hardware.gpuName != nil }
+    }
+
+    /// A stored choice this Mac doesn't have falls back to the processor.
+    private var metric: SystemMetric {
+        metrics.contains(storedMetric) ? storedMetric : .processor
+    }
 
     var body: some View {
-        Page {
-            OverviewCard()
-            ProcessorCard()
-            if system.hardware.gpuName != nil {
-                GraphicsCard()
+        Page(maxWidth: 1240) {
+            VStack(alignment: .leading, spacing: Spacing.l) {
+                VerdictHeader()
+                    .padding(.bottom, Spacing.xs)
+                HStack(spacing: Spacing.s) {
+                    ForEach(metrics) { item in
+                        MetricTile(metric: item, isSelected: item == metric, showsSymbol: layout != .compact) { storedMetric = item }
+                            .matchedGeometryEffect(id: item, in: tiles)
+                    }
+                }
+                // One outline that slides to the chosen tile, rather than
+                // one per tile switching on and off.
+                .overlay {
+                    SelectionOutline(metric: metric)
+                        .matchedGeometryEffect(id: metric, in: tiles, isSource: false)
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Metrics")
+                if layout == .wide {
+                    HStack(alignment: .top, spacing: Spacing.l) {
+                        // The chart takes up the slack, so both columns end
+                        // on the same line.
+                        MetricDetailCard(metric: metric, chartHeight: 280)
+                            .frame(maxHeight: .infinity)
+                        VStack(spacing: Spacing.l) {
+                            AppsCard(metric: metric, rows: 8)
+                            ThisMacCard()
+                        }
+                        .frame(width: Self.sideColumn)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    MetricDetailCard(metric: metric, chartHeight: 180)
+                    AppsCard(metric: metric, rows: 5)
+                    ThisMacCard()
+                }
             }
-            MemoryCard()
-            NetworkCard()
-            DiskCard()
-            TopProcessesCard()
-            SystemInfoCard()
+            .animation(reduceMotion ? nil : Motion.select, value: metric)
+            .onGeometryChange(for: PageLayout.self) { PageLayout(width: $0.size.width) } action: { layout = $0 }
         }
         // Sample only while the window is in the active app, like the battery
         // dashboard: a page left open behind other windows costs nothing.
-        .onAppear { system.isPageVisible = appearsActive }
+        .onAppear {
+            system.showsGraphicsApps = metric == .graphics
+            system.isPageVisible = appearsActive
+        }
         .onChange(of: appearsActive) { _, active in system.isPageVisible = active }
+        .onChange(of: metric) { _, metric in system.showsGraphicsApps = metric == .graphics }
         .onDisappear { system.isPageVisible = false }
     }
 }
 
-/// macOS's thermal state in words, coloured once it leaves nominal. Pushed
-/// by the system (the monitor observes its notification), so it costs
-/// nothing until it changes.
-private struct ThermalLine: View {
+// MARK: - Verdict
+
+/// The answer in a sentence, before any numbers.
+private struct VerdictHeader: View {
     @Environment(SystemMonitor.self) private var system
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if let state = system.thermalState {
-            Divider()
-            Label(SystemStyle.label(for: state), systemImage: SystemStyle.symbol(for: state))
-                .font(.callout)
-                .foregroundStyle(SystemStyle.tint(for: state))
-                .help("How hard macOS is working to keep the Mac cool. Serious and Critical slow the chip down.")
-                .animation(.spanner, value: state)
-        }
-    }
-}
-
-// MARK: - Overview
-
-private struct OverviewCard: View {
-    @Environment(SystemMonitor.self) private var system
-
-    var body: some View {
-        let snapshot = system.snapshot
-        Card {
-            VStack(alignment: .leading, spacing: Spacing.l) {
-                gauges(snapshot)
-                    .padding(.top, Spacing.s)
-                ThermalLine()
-            }
-        }
-    }
-
-    private func gauges(_ snapshot: SystemSnapshot?) -> some View {
-        HStack(alignment: .top, spacing: Spacing.l) {
-            gauge(title: "Processor", fraction: snapshot?.cpu?.total,
-                  tint: SystemStyle.tint(load: snapshot?.cpu?.total ?? 0, base: SystemStyle.cpu),
-                  detail: system.hardware.cpuName ?? "CPU")
-            if let gpuName = system.hardware.gpuName {
-                gauge(title: "Graphics", fraction: snapshot?.gpu?.utilization,
-                      tint: SystemStyle.tint(load: snapshot?.gpu?.utilization ?? 0, base: SystemStyle.gpu),
-                      detail: gpuName)
-            }
-            gauge(title: "Memory", fraction: snapshot?.memory?.fraction,
-                  tint: SystemStyle.tint(for: snapshot?.memory?.pressure ?? .normal),
-                  detail: snapshot?.memory.map { "\(SpannerFormat.memory($0.used)) of \(SpannerFormat.memory($0.total))" } ?? " ")
-        }
-    }
-
-    private func gauge(title: String, fraction: Double?, tint: Color, detail: String) -> some View {
-        VStack(spacing: Spacing.s) {
-            LoadRing(fraction: fraction, tint: tint, size: 88, animated: false)
-            VStack(spacing: Spacing.xxs) {
-                Text(title).font(.headline)
-                Text(detail)
-                    .font(.caption)
+        let verdict = system.verdict
+        let hasAdvice = verdict?.severity == .warning || verdict?.severity == .critical
+        HStack(alignment: .center, spacing: Spacing.m) {
+            Image(systemName: verdict.map(SystemStyle.symbol) ?? "circle.dotted")
+                .font(.system(size: 34, weight: .medium))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(verdict.map { SystemStyle.tint(for: $0.severity) } ?? .secondary)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .frame(width: 40)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: Spacing.xxs) {
+                Text(verdict?.title ?? "Checking your Mac…")
+                    .font(.largeTitle.weight(.semibold))
+                    .contentTransition(.opacity)
+                VerdictDetail()
+                    .font(.title3)
                     .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
+                    // While all is well this names a new app every few
+                    // seconds; on one line it can't push the page down.
+                    .lineLimit(hasAdvice ? 2 : 1)
+                    .minimumScaleFactor(hasAdvice ? 1 : 0.85)
+                    .fixedSize(horizontal: false, vertical: true)
+                    // A line's height even when its text has shrunk.
+                    .frame(minHeight: 20)
             }
         }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(fraction.map { "\(SpannerFormat.percent($0)), \(detail)" } ?? "Measuring")
-    }
-}
-
-// MARK: - Processor
-
-private struct ProcessorCard: View {
-    @Environment(SystemMonitor.self) private var system
-
-    var body: some View {
-        let cpu = system.cpu
-        Card {
-            VStack(alignment: .leading, spacing: Spacing.l) {
-                CardTitle(title: "Processor")
-                ProcessorStats(user: cpu?.user, system: cpu?.system, load: system.loadAverage, uptime: system.uptime)
-                LoadChart(history: system.cpuHistory, tint: SystemStyle.cpu)
-                if let cores = cpu?.cores, !cores.isEmpty {
-                    CoreBars(cores: cores, clusters: CoreKind.clusters(system.hardware.coreKinds))
-                }
-            }
-        }
-    }
-}
-
-/// User and system time, load average and uptime.
-private struct ProcessorStats: View {
-    let user: Double?
-    let system: Double?
-    let load: LoadAverage?
-    let uptime: TimeInterval?
-
-    var body: some View {
-        TileRow {
-            StatTile(title: "User", value: user.map(SpannerFormat.percent) ?? "–",
-                     detail: "Apps' own code")
-            StatTile(title: "System", value: system.map(SpannerFormat.percent) ?? "–",
-                     detail: "macOS on their behalf")
-            StatTile(title: "Load average", value: load?.formatted ?? "–", detail: "1, 5 and 15 minutes")
-            StatTile(title: "Uptime", value: uptime.map(SpannerFormat.uptime) ?? "–", detail: "Since startup")
-        }
-    }
-}
-
-/// One vertical bar per logical core, grouped into clusters (Efficiency,
-/// Performance and any newer kind) when the device tree says which is which.
-private struct CoreBars: View {
-    let cores: [Double]
-    let clusters: [CoreCluster]
-
-    private struct Group: Identifiable {
-        let id: Int
-        let title: String?
-        let range: Range<Int>
-    }
-
-    private var groups: [Group] {
-        // Clusters that don't describe every core would label the wrong bars.
-        guard clusters.first?.range.lowerBound == 0, clusters.last?.range.upperBound == cores.count else {
-            return [Group(id: 0, title: nil, range: cores.indices)]
-        }
-        return clusters.map { Group(id: $0.id, title: $0.kind.title, range: $0.range) }
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: Spacing.xl) {
-            ForEach(groups) { group in
-                VStack(alignment: .leading, spacing: Spacing.xs) {
-                    HStack(alignment: .bottom, spacing: Spacing.xs) {
-                        // Core numbers are stable identities.
-                        ForEach(group.range, id: \.self) { core in
-                            CoreBar(load: cores[core])
-                        }
-                    }
-                    .frame(height: 44)
-                    if let title = group.title {
-                        Text(title)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                    }
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Load per core")
-        .accessibilityValue(cores.map(SpannerFormat.percent).joined(separator: ", "))
-    }
-}
-
-private struct CoreBar: View {
-    let load: Double
-
-    var body: some View {
-        // Fixed-size shapes scaled by the load: cheaper than a GeometryReader
-        // re-laying out each bar every sample. No animation: ten springs
-        // every two seconds kept the page rendering most of the time.
-        Capsule()
-            .fill(.quaternary)
-            .overlay(alignment: .bottom) {
-                Capsule()
-                    .fill(SystemStyle.tint(load: load, base: SystemStyle.cpu).gradient)
-                    .scaleEffect(x: 1, y: max(0.08, load), anchor: .bottom)
-            }
-            .frame(width: 16)
-    }
-}
-
-// MARK: - Graphics
-
-private struct GraphicsCard: View {
-    @Environment(SystemMonitor.self) private var system
-
-    var body: some View {
-        Card {
-            VStack(alignment: .leading, spacing: Spacing.l) {
-                HStack(alignment: .firstTextBaseline) {
-                    CardTitle(title: "Graphics")
-                    Spacer()
-                    if let memory = system.gpu?.memoryInUse {
-                        Text("\(SpannerFormat.memory(memory)) in use")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                }
-                LoadChart(history: system.gpuHistory, tint: SystemStyle.gpu)
-            }
-        }
-    }
-}
-
-// MARK: - Memory
-
-private struct MemoryCard: View {
-    @Environment(SystemMonitor.self) private var system
-
-    private struct Segment: Identifiable {
-        let id: String
-        let bytes: UInt64
-        let color: Color
-        var title: String { id }
-    }
-
-    var body: some View {
-        let memory = system.memory
-        Card {
-            VStack(alignment: .leading, spacing: Spacing.l) {
-                HStack(alignment: .firstTextBaseline) {
-                    CardTitle(title: "Memory")
-                    Spacer()
-                    if let pressure = memory?.pressure {
-                        // Coloured only once pressure is worth noticing.
-                        Text("Pressure: \(SystemStyle.label(for: pressure))")
-                            .font(.caption)
-                            .foregroundStyle(pressure == .normal ? .secondary : SystemStyle.tint(for: pressure))
-                    }
-                }
-                if let memory {
-                    breakdown(memory)
-                }
-                LoadChart(history: system.memoryHistory, tint: SystemStyle.memory)
-            }
-        }
-    }
-
-    private func breakdown(_ memory: MemoryUsage) -> some View {
-        let segments = [
-            Segment(id: "App", bytes: memory.app, color: SystemStyle.memory),
-            Segment(id: "Wired", bytes: memory.wired, color: .orange),
-            Segment(id: "Compressed", bytes: memory.compressed, color: .purple),
-            Segment(id: "Cached", bytes: memory.cached, color: .gray),
-        ]
-        return VStack(alignment: .leading, spacing: Spacing.m) {
-            StackedBar(segments: segments.map { StackedBar.Segment(id: $0.id, value: Double($0.bytes), color: $0.color) },
-                       total: Double(memory.total))
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: Spacing.l, alignment: .topLeading)],
-                      alignment: .leading, spacing: Spacing.m) {
-                ForEach(segments) { segment in
-                    legendItem(segment.title, value: SpannerFormat.memory(segment.bytes), color: segment.color)
-                }
-                legendItem("Swap", value: SpannerFormat.memory(memory.swapUsed), color: nil)
-            }
-        }
-    }
-
-    private func legendItem(_ title: String, value: String, color: Color?) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: Spacing.xs) {
-            Circle()
-                .fill(color ?? .clear)
-                .strokeBorder(color == nil ? Color.secondary : .clear, lineWidth: 1)
-                .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title).font(.caption).foregroundStyle(.secondary)
-                Text(value)
-                    .font(.callout.weight(.medium))
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
-            }
-        }
+        // The headline changes rarely, so this runs only when there is news.
+        .animation(.spanner, value: verdict)
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
     }
 }
 
-// MARK: - Chart
-
-/// The last two minutes of a 0...1 load as a filled line. Animations are
-/// off: a new point every two seconds shifting the whole line is easier to
-/// read, and much cheaper, without a transition.
-private struct LoadChart: View {
-    let history: MetricHistory
-    let tint: Color
+/// Its own view, because the busiest app changes far more often than the
+/// verdict above it.
+private struct VerdictDetail: View {
+    @Environment(SystemMonitor.self) private var system
 
     var body: some View {
-        Group {
-            if history.count < 2 {
-                Text("Collecting data…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                // Each sample keeps its id as the history scrolls, so the
-                // chart diffs one new point per tick. The newest sample sits
-                // at the right edge; older ones extend left.
-                Chart(history.samples) { sample in
-                    AreaMark(x: .value("Time", sample.id), y: .value("Load", sample.value))
-                        .foregroundStyle(tint.opacity(0.18).gradient)
-                        .interpolationMethod(.monotone)
-                    LineMark(x: .value("Time", sample.id), y: .value("Load", sample.value))
-                        .foregroundStyle(tint)
-                        .lineStyle(StrokeStyle(lineWidth: 1.5))
-                        .interpolationMethod(.monotone)
-                }
-                .chartXScale(domain: history.idDomain)
-                .chartYScale(domain: 0...1)
-                .chartXAxis(.hidden)
-                .chartYAxis {
-                    AxisMarks(position: .trailing, values: [0, 0.5, 1]) { value in
-                        AxisGridLine()
-                        AxisValueLabel {
-                            if let load = value.as(Double.self) { Text(SpannerFormat.percent(load)) }
-                        }
-                    }
-                }
-                .transaction { $0.animation = nil }
-            }
+        Text(system.verdict?.detail(processes: system.processes, graphics: system.graphicsApps,
+                                    startupVolume: system.volumes?.first(where: \.isStartup),
+                                    cores: system.coreCount) ?? "Taking the first readings.")
+            .monospacedDigit()
+    }
+}
+
+// MARK: - Tiles
+
+private extension SystemMonitor {
+    /// The colour of trouble with a metric; nil when it is fine.
+    func alertTint(for metric: SystemMetric) -> Color? {
+        switch metric {
+        case .memory:
+            let pressure = memory?.pressure ?? .normal
+            return pressure == .normal ? nil : SystemStyle.tint(for: pressure)
+        case .disk:
+            return volumes?.first(where: \.isStartup).map(SystemVerdict.isAlmostFull) == true ? .orange : nil
+        case .processor, .graphics, .network:
+            return nil
         }
-        .frame(height: 110)
+    }
+}
+
+private struct SelectionOutline: View {
+    @Environment(SystemMonitor.self) private var system
+    let metric: SystemMetric
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: CornerRadius.l, style: .continuous)
+            .strokeBorder(system.alertTint(for: metric) ?? metric.tint, lineWidth: 1.5)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+/// One metric at a glance: its reading, a word of context and its trend.
+/// Choosing it shows the full chart below.
+private struct MetricTile: View {
+    @Environment(SystemMonitor.self) private var system
+    let metric: SystemMetric
+    let isSelected: Bool
+    let showsSymbol: Bool
+    let select: () -> Void
+    @State private var isHovered = false
+
+    private struct Content {
+        var value: String
+        var symbol: String?
+        var context: String
+        /// Set when the context line reports trouble. The symbol changes too,
+        /// so colour isn't the only sign.
+        var alert: Color?
+        var history: MetricHistory
+        var scale: Double
+        var spoken: String
+    }
+
+    var body: some View {
+        let content = content
+        let tint = content.alert ?? metric.tint
+        let shape = RoundedRectangle(cornerRadius: CornerRadius.l, style: .continuous)
+        Button(action: select) {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: Spacing.xs) {
+                    HStack(spacing: Spacing.xs) {
+                        if showsSymbol || content.alert != nil {
+                            // Symbols differ in width; a fixed column keeps
+                            // the names aligned.
+                            Image(systemName: content.alert == nil ? metric.symbol : "exclamationmark.triangle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(tint)
+                                .frame(width: 14)
+                        }
+                        Text(metric.title)
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(isSelected ? .primary : .secondary)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .frame(height: 16)
+                    // Fixed heights: text that shrinks to fit would make one
+                    // tile shorter than the next.
+                    Reading(text: content.value, symbol: content.symbol, tint: tint, size: 22)
+                        .frame(height: 27, alignment: .bottomLeading)
+                    Text(content.context)
+                        .font(.caption)
+                        .foregroundStyle(content.alert == nil ? .secondary : .primary)
+                        .monospacedDigit()
+                        .minimumScaleFactor(0.8)
+                        .frame(height: 13)
+                }
+                .lineLimit(1)
+                .padding(.horizontal, Spacing.m)
+                .padding(.top, Spacing.m)
+                Sparkline(history: content.history, scale: content.scale, tint: tint)
+                    .equatable()
+                    .frame(height: 32)
+                    .padding(.top, Spacing.s)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                shape.fill(.background.secondary)
+                shape.fill(tint.opacity(isSelected ? 0.1 : isHovered ? 0.05 : 0))
+                    .animation(Motion.hover, value: isHovered)
+            }
+            .clipShape(shape)
+            .overlay { shape.strokeBorder(.separator.opacity(0.6), lineWidth: 0.5) }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Last two minutes")
-        .accessibilityValue(history.last.map { "Now \(SpannerFormat.percent($0))" } ?? "Collecting data")
+        .accessibilityLabel(metric.title)
+        .accessibilityValue(content.spoken)
+        .accessibilityHint("Shows the chart and the apps behind it")
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default, select)
+    }
+
+    private var content: Content {
+        switch metric {
+        case .processor:
+            let value = system.cpu.map { SpannerFormat.percent($0.total) }
+            return Content(value: value ?? "–", context: system.hardware.cpuName ?? "\(system.coreCount) cores",
+                           history: system.cpuHistory, scale: 1, spoken: value ?? "Measuring")
+        case .memory:
+            let memory = system.memory
+            let value = memory.map { SpannerFormat.percent($0.fraction) }
+            let isTight = (memory?.pressure ?? .normal) != .normal
+            let used = memory.map { SpannerFormat.memory($0.used, of: $0.total) }
+            return Content(value: value ?? "–",
+                           context: isTight ? "Pressure \(SystemStyle.label(for: memory?.pressure ?? .normal).lowercased())" : used ?? " ",
+                           alert: system.alertTint(for: .memory),
+                           history: system.memoryHistory, scale: 1,
+                           spoken: [value, used, memory.map { "pressure \(SystemStyle.label(for: $0.pressure))" }]
+                               .compactMap { $0 }.joined(separator: ", "))
+        case .graphics:
+            let value = system.gpu.map { SpannerFormat.percent($0.utilization) }
+            let memory = system.gpu?.memoryInUse.map { "\(SpannerFormat.memory($0)) in use" }
+            return Content(value: value ?? "–", context: memory ?? " ", history: system.gpuHistory, scale: 1,
+                           spoken: [value, memory].compactMap { $0 }.joined(separator: ", "))
+        case .network:
+            if system.networkLink == .disconnected {
+                return Content(value: "Offline", context: "No connection", history: system.downloadHistory,
+                               scale: SpannerFormat.rateScale(peak: 0), spoken: "Offline")
+            }
+            let rates = system.network?.rates
+            let down = rates.map { SpannerFormat.rate($0.inbound) }, up = rates.map { SpannerFormat.rate($0.outbound) }
+            return Content(value: down ?? "–", symbol: "arrow.down", context: up.map { "↑ \($0)" } ?? " ",
+                           history: system.downloadHistory, scale: Self.scale(system.downloadHistory),
+                           spoken: down.map { "Download \($0), upload \(up ?? "")" } ?? "Measuring")
+        case .disk:
+            let rates = system.disk?.rates
+            let volume = system.volumes?.first(where: \.isStartup)
+            let free = volume.map { "\(SpannerFormat.bytes($0.available)) free" }
+            let value = rates.map { SpannerFormat.rate($0.inbound + $0.outbound) }
+            return Content(value: value ?? "–", context: free ?? " ", alert: system.alertTint(for: .disk),
+                           history: system.diskHistory, scale: Self.scale(system.diskHistory),
+                           spoken: [value.map { "Reading and writing \($0)" }, free].compactMap { $0 }.joined(separator: ", "))
+        }
+    }
+
+    private static func scale(_ history: MetricHistory) -> Double {
+        SpannerFormat.rateScale(peak: history.values.filter { !$0.isNaN }.max() ?? 0)
     }
 }
